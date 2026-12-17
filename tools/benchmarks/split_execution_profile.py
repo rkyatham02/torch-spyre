@@ -12,7 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Profile device utilization: split execution (1) vs single-stream (0)."""
+"""Profile device utilization: split execution (1) vs single-stream (0).
+
+Read the caveats in split_execution_bench.py first: the device order is the
+same in both modes, and in VF mode both route the same way, so the device mode
+recorded in the output matters when attributing a difference.
+
+Busy, idle and gap numbers are only device time when every kernel and memcpy
+event carries ``args.timestamp_source == "calibrated"``. Events marked
+"estimated (host completion, 1 ns/tick)" are host time; the run fails if any
+appear. ``h2d_kernel_overlap_us`` is the intersection of the host-to-device
+upload intervals with the kernel intervals, the direct measure of device-level
+overlap.
+"""
 
 import argparse
 import json
@@ -25,11 +37,16 @@ import time
 from typing import Any
 
 from split_execution_bench import (
+    ALL_WORKLOADS,
     MODES,
-    TILE_SIZES,
-    WORKLOADS,
     _run_child,
+    check_outputs,
+    child_environment,
+    make_launch_inputs,
+    mode_order,
+    rotated_order,
     build_compiled,
+    workload_components,
 )
 
 PROFILER_ENV = {
@@ -64,17 +81,52 @@ def _merge_intervals(intervals: list[tuple[float, float]]) -> list[tuple[float, 
     return merged
 
 
+def _intersection_us(
+    a: list[tuple[float, float]], b: list[tuple[float, float]]
+) -> float:
+    """Total length of the intersection of two interval sets (merged inside)."""
+    a = _merge_intervals(a)
+    b = _merge_intervals(b)
+    total = 0.0
+    i = j = 0
+    while i < len(a) and j < len(b):
+        lo = max(a[i][0], b[j][0])
+        hi = min(a[i][1], b[j][1])
+        if hi > lo:
+            total += hi - lo
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def _is_estimated(event: dict) -> bool:
+    args = event.get("args")
+    source = args.get("timestamp_source") if isinstance(args, dict) else None
+    return isinstance(source, str) and source.startswith("estimated")
+
+
+def _interval(event: dict) -> tuple[float, float]:
+    return (event["ts"], event["ts"] + event.get("dur", 0))
+
+
 def trace_metrics(trace_events: list[dict]) -> dict[str, Any]:
     """Extract utilization and timing metrics from Chrome trace events."""
     events = _finite_complete_events(trace_events)
     kernels = [e for e in events if e.get("cat") == "kernel"]
     memcpys = [e for e in events if e.get("cat") == "gpu_memcpy"]
+    h2ds = [e for e in memcpys if "HtoD" in e.get("name", "")]
     host_spans = [
         e
         for e in events
         if e.get("name") == "launch::HostCompute" and e.get("cat") != "kernel"
     ]
     transfer_us = float(sum(e.get("dur", 0) for e in memcpys))
+    estimated = sum(1 for e in [*kernels, *memcpys] if _is_estimated(e))
+    h2d_overlap = _intersection_us(
+        [_interval(e) for e in h2ds], [_interval(e) for e in kernels]
+    )
 
     if not kernels:
         return {
@@ -85,10 +137,12 @@ def trace_metrics(trace_events: list[dict]) -> dict[str, Any]:
             "idle_us": 0.0,
             "max_gap_us": 0.0,
             "transfer_us": transfer_us,
+            "h2d_kernel_overlap_us": 0.0,
             "host_compute_spans": len(host_spans),
+            "estimated_events": estimated,
         }
 
-    merged = _merge_intervals([(e["ts"], e["ts"] + e.get("dur", 0)) for e in kernels])
+    merged = _merge_intervals([_interval(e) for e in kernels])
     busy = sum(end - start for start, end in merged)
     window = merged[-1][1] - merged[0][0]
     gaps = [merged[i + 1][0] - merged[i][1] for i in range(len(merged) - 1)]
@@ -100,12 +154,14 @@ def trace_metrics(trace_events: list[dict]) -> dict[str, Any]:
         "idle_us": float(window - busy),
         "max_gap_us": float(max(gaps)) if gaps else 0.0,
         "transfer_us": transfer_us,
+        "h2d_kernel_overlap_us": float(h2d_overlap),
         "host_compute_spans": len(host_spans),
+        "estimated_events": estimated,
     }
 
 
 def _child_profile(
-    shape: tuple[int, int, int], tile_size: int | None, num_launches: int
+    components: list[dict[str, Any]], num_launches: int
 ) -> dict[str, Any]:
     """Profile back-to-back launches under torch.profiler in a child process."""
     import torch
@@ -116,35 +172,45 @@ def _child_profile(
     import torch_spyre  # noqa: F401
     from torch_spyre import _C
 
-    m, k, n = shape
     torch._dynamo.reset()
     torch.manual_seed(0)
     device = torch.device("spyre")
 
-    pairs = [
-        (
-            torch.randn(m, k, dtype=torch.float16).to(device),
-            torch.randn(k, n, dtype=torch.float16).to(device),
-        )
-        for _ in range(num_launches)
-    ]
-    compiled = build_compiled(tile_size)
-    compiled(*pairs[0])
+    cpu_pairs, dev_pairs = make_launch_inputs(components, num_launches)
+    compiled = [build_compiled(c["tile_size"]) for c in components]
+
+    def launch(shift: int) -> list[Any]:
+        outs: list[Any] = [None] * num_launches
+        for i in rotated_order(num_launches, shift):
+            outs[i] = compiled[i % len(compiled)](*dev_pairs[i])
+        return outs
+
+    # Compile every program once, then run a full untimed rep so the profiled
+    # rep starts from a state where every output slot holds a previous result.
+    for i in range(min(len(compiled), num_launches)):
+        compiled[i % len(compiled)](*dev_pairs[i])
+    launch(0)
     torch.accelerator.synchronize(device)
 
     with TemporaryFileName(mode="w+") as trace_path:
         with profile(
             activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
         ) as prof:
-            outs = [compiled(a, b) for a, b in pairs]
+            # A different pair-to-position order than the untimed rep (n > 1).
+            outs = launch(1)
             torch.accelerator.synchronize(device)
         prof.export_chrome_trace(trace_path)
         with open(trace_path) as f:
             trace_data = json.load(f)
+
+    max_rel_err = check_outputs(outs, cpu_pairs)
     del outs
 
     result = trace_metrics(trace_data.get("traceEvents", []))
     result["tracker_enabled"] = _C.get_hazard_tracker_enabled()
+    result["max_rel_err"] = max_rel_err
+    result["stale_output_detection"] = num_launches > 1
+    result["environment"] = child_environment()
 
     torch.accelerator.synchronize(device)
     return result
@@ -157,6 +223,7 @@ _METRIC_KEYS = (
     "idle_us",
     "max_gap_us",
     "transfer_us",
+    "h2d_kernel_overlap_us",
     "host_compute_spans",
 )
 
@@ -166,16 +233,21 @@ def _aggregate(rounds: list[dict[str, Any]]) -> dict[str, float]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument(
         "--workload",
         action="append",
-        choices=sorted(WORKLOADS),
+        choices=ALL_WORKLOADS,
         help="workload(s) to run (default: all)",
     )
     parser.add_argument("--launches", type=int, default=12, help="launches profiled")
     parser.add_argument(
-        "--rounds", type=int, default=3, help="interleaved on/off child pairs"
+        "--rounds",
+        type=int,
+        default=4,
+        help="interleaved on/off child pairs; the order alternates (ABBA)",
     )
     parser.add_argument("--timeout", type=float, default=180.0, help="seconds/child")
     parser.add_argument("--json", type=pathlib.Path, help="write results to JSON")
@@ -186,20 +258,20 @@ def main() -> int:
     if ns.rounds < 1:
         parser.error("--rounds must be >= 1")
 
-    workloads = ns.workload or sorted(WORKLOADS)
+    workloads = ns.workload or ALL_WORKLOADS
     results: dict[str, Any] = {
         "launches": ns.launches,
         "rounds": ns.rounds,
+        "environment": None,
         "workloads": {},
     }
 
     with tempfile.TemporaryDirectory(prefix="spyre_profile_cache_") as cache:
         for wl in workloads:
-            shape = WORKLOADS[wl]
-            tile_size = TILE_SIZES.get(wl)
+            components = workload_components(wl)
             per_mode: dict[str, list[dict[str, Any]]] = {mode: [] for mode in MODES}
             for rnd in range(ns.rounds):
-                for mode, flag in MODES.items():
+                for mode, flag in mode_order(rnd):
                     print(
                         f"[{wl}] round {rnd + 1}/{ns.rounds} {mode}...",
                         file=sys.stderr,
@@ -214,7 +286,7 @@ def main() -> int:
                     out = _run_child(
                         env,
                         _child_profile,
-                        (shape, tile_size, ns.launches),
+                        (components, ns.launches),
                         ns.timeout,
                     )
                     if out["tracker_enabled"] != (flag == "1"):
@@ -228,20 +300,39 @@ def main() -> int:
                             "(check the build has the profiler and "
                             "USE_SPYRE_PROFILER=1)"
                         )
+                    if out["estimated_events"]:
+                        raise RuntimeError(
+                            f"{wl}/{mode}: {out['estimated_events']} kernel/memcpy "
+                            "events have estimated (host) timestamps, so busy, "
+                            "idle and gap numbers would be host time; check "
+                            "FLEX_TIMESTAMP_CALIBRATION"
+                        )
+                    if results["environment"] is None:
+                        results["environment"] = out["environment"]
                     per_mode[mode].append(out)
                     time.sleep(0.5)
 
             results["workloads"][wl] = {
-                "shape_mkn": list(shape),
-                "tile_size": tile_size,
+                "components": components,
                 "summary": {mode: _aggregate(r) for mode, r in per_mode.items()},
+                "max_rel_err": max(
+                    r["max_rel_err"] for rs in per_mode.values() for r in rs
+                ),
                 "rounds": per_mode,
             }
 
-    print(f"\nlaunches={ns.launches} rounds={ns.rounds} (median across rounds)")
+    env_info = results["environment"]
+    print(
+        f"\ndevice_mode={env_info['device_mode']} torch={env_info['torch']} "
+        f"torch_spyre={env_info['torch_spyre']} "
+        f"SPYRE_NUM_CPUS={env_info['env']['SPYRE_NUM_CPUS']} "
+        f"torch_threads={env_info['torch_num_threads']}"
+    )
+    print(f"launches={ns.launches} rounds={ns.rounds} (median across rounds)")
     print(
         f"{'workload':<10} {'mode':<12} {'util':>7} {'busy_ms':>9} {'window_ms':>10} "
-        f"{'idle_ms':>8} {'maxgap_ms':>10} {'xfer_ms':>8} {'hc_spans':>8}"
+        f"{'idle_ms':>8} {'maxgap_ms':>10} {'xfer_ms':>8} {'h2d_k_ms':>9} "
+        f"{'hc_spans':>8}"
     )
     for wl, r in results["workloads"].items():
         for mode, s in r["summary"].items():
@@ -249,7 +340,9 @@ def main() -> int:
                 f"{wl:<10} {mode:<12} {s['utilization']:>7.1%} "
                 f"{s['kernel_busy_us'] / 1000:>9.3f} {s['window_us'] / 1000:>10.3f} "
                 f"{s['idle_us'] / 1000:>8.3f} {s['max_gap_us'] / 1000:>10.3f} "
-                f"{s['transfer_us'] / 1000:>8.3f} {s['host_compute_spans']:>8.0f}"
+                f"{s['transfer_us'] / 1000:>8.3f} "
+                f"{s['h2d_kernel_overlap_us'] / 1000:>9.3f} "
+                f"{s['host_compute_spans']:>8.0f}"
             )
 
     if ns.json:
