@@ -365,10 +365,36 @@ ID_PROFILES = {
 }
 GENERIC_PROFILE = "generic"
 DEFAULT_PROFILE = "perf-kernel"
+# How a profile binds its keys when a definition does not; only keys every producer reads the same way.
+_SERVE_BINDINGS = {
+    "record_type": {"key": "record_type", "value": "model"},
+    "tensor_parallel": {"key": "tensor_parallel", "from": "system.tp"},
+    "input_len": {"key": "input_len", "value": ""},
+    "output_len": {"key": "output_len", "value": ""},
+}
+PROFILE_BINDINGS = {
+    "serve": _SERVE_BINDINGS,
+    "serve-sweep": _SERVE_BINDINGS,
+    "vllm": _SERVE_BINDINGS,
+    "vllm-sweep": _SERVE_BINDINGS,
+}
 ID_SOURCES = ("case.", "system.", "input.")
 TAG_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}\Z"
 IDENT_NAME = r"^[a-z0-9_][a-z0-9._@:/-]{0,199}\Z"
 RUN_LEVEL_TAGS = ("tier", "suite", "run")
+
+
+def profile_discriminators(blk):
+    """A block's discriminators in profile order, with the keys it leaves to its profile filled in."""
+    discs = list(blk.get("discriminators", []))
+    profile = blk.get("profile", DEFAULT_PROFILE)
+    fill = PROFILE_BINDINGS.get(profile)
+    if not fill:
+        return discs
+    given = {d.get("key"): d for d in discs}
+    order = ID_PROFILES[profile]
+    done = [given[k] if k in given else dict(fill[k]) for k in order if k in given or k in fill]
+    return done + [d for d in discs if d.get("key") not in order]
 
 
 def check_profile(profile):
@@ -1457,7 +1483,7 @@ class Catalog:
             elif not re.match(TAG_PATTERN, t):
                 bad.append(f"tags: {t!r} does not match {TAG_PATTERN}")
         profile = blk.get("profile", DEFAULT_PROFILE)
-        discs = blk.get("discriminators", [])
+        discs = profile_discriminators(blk)
         keys = [d.get("key") for d in discs]
         for k in dict.fromkeys(keys):
             nk = norm(k)
@@ -1474,9 +1500,16 @@ class Catalog:
         if not bad and profile == GENERIC_PROFILE and keys != sorted(keys):
             bad.append(f"discriminators: profile generic hashes the sorted prop names; list {sorted(keys)}, not {keys}")
         if not bad and profile in ID_PROFILES and keys != list(ID_PROFILES[profile]):
+            missing = [k for k in ID_PROFILES[profile] if k not in keys]
+            how = (
+                f"so bind {missing} too (use value: '' for an empty one); it fills "
+                f"{sorted(PROFILE_BINDINGS.get(profile, {}))} on its own"
+                if missing
+                else f"not {keys}"
+            )
             bad.append(
-                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order "
-                f"(use value: '' for an empty one), not {keys}: any other list derives an id that producer never writes"
+                f"discriminators: profile {profile} hashes exactly {list(ID_PROFILES[profile])} in that order, "
+                f"{how}: any other list derives an id that producer never writes"
             )
         for n, d in enumerate(discs):
             at = f"discriminators[{n}] ({d.get('key')})"
@@ -2300,7 +2333,7 @@ class Catalog:
         raw = self._identity(c)["disc"]
         bad = [] if errs is None else errs
         disc, keys = {}, []
-        for n, d in enumerate(blk.get("discriminators", [])):
+        for n, d in enumerate(profile_discriminators(blk)):
             keys.append(d.get("key"))
             if "from" not in d:
                 disc[d.get("key")] = dstr(d.get("value"))
@@ -2855,20 +2888,13 @@ def reuse_lookup(rows, events, want, now=None):
     return None, why
 
 
-def plan(cat, request, leg, existing=(), invalidations=(), now=None):
-    """Request + leg facts + stored results -> plan (cases with action run | reuse | skip | missing and a reason)."""
-    if cat.errors:
-        raise PlanError("\n".join(cat.errors))
-    now = now or datetime.now(timezone.utc)
-    pol = cat.policy.spec if cat.policy else None
-    known = set((pol or {}).get("purposes", {})) | set(
-        (cat.quality_policy.spec["purposes"] if cat.quality_policy else {})
-    )
-    if (pol or cat.quality_policy) and request.get("purpose") and request["purpose"] not in known:
-        raise PlanError(
-            f"purpose {request['purpose']!r} is not in ValidityPolicy/{(cat.policy or cat.quality_policy).name} ({sorted(known)})"
-        )
-    sel, ov = request.get("selection") or {}, request.get("overrides") or {}
+def resolve_selection(cat, sel):
+    """A request's `selection` block -> (cases, {case name: the Selection that chose it}).
+
+    The one place a selection becomes a case list. Anything that has to agree with a plan on *which*
+    cases a name means -- `list --cases --selection`, and through it the sendnn leg, which measures
+    the same named cases on the old stack -- resolves it here rather than reimplementing the rules.
+    """
     sels = {d.name: d for d in cat.docs if d.kind == "Selection"}
     chosen, sel_of = [], {}
     # Named by the request, or by a Selection stating its own `types`: the default type must not drop these.
@@ -2913,6 +2939,24 @@ def plan(cat, request, leg, existing=(), invalidations=(), now=None):
         for c in dict((c["name"], c) for c in chosen).values()
         if c["type"] == ttype or (not explicit and c["name"] in asked_for)
     ]
+    return chosen, sel_of
+
+
+def plan(cat, request, leg, existing=(), invalidations=(), now=None):
+    """Request + leg facts + stored results -> plan (cases with action run | reuse | skip | missing and a reason)."""
+    if cat.errors:
+        raise PlanError("\n".join(cat.errors))
+    now = now or datetime.now(timezone.utc)
+    pol = cat.policy.spec if cat.policy else None
+    known = set((pol or {}).get("purposes", {})) | set(
+        (cat.quality_policy.spec["purposes"] if cat.quality_policy else {})
+    )
+    if (pol or cat.quality_policy) and request.get("purpose") and request["purpose"] not in known:
+        raise PlanError(
+            f"purpose {request['purpose']!r} is not in ValidityPolicy/{(cat.policy or cat.quality_policy).name} ({sorted(known)})"
+        )
+    sel, ov = request.get("selection") or {}, request.get("overrides") or {}
+    chosen, sel_of = resolve_selection(cat, sel)
     records = []
     for c in chosen:
         env_name = request.get("environment") or c["environment"]
