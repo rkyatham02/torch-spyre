@@ -236,6 +236,10 @@ def generate_constant_info(
                 encoded_value = 0x7FFE
             elif data_format == DataFormats.SEN169_FP16 and value == -DLFLOAT16_MAX:
                 encoded_value = 0xFFFE
+            elif data_format == DataFormats.SENINT16:
+                # encode_constant has no integer path; an int16 constant is its
+                # 16-bit pattern.
+                encoded_value = int(value) & 0xFFFF
             else:
                 encoded_value = encode_constant(value, data_format)
         except (ValueError, TypeError) as e:
@@ -337,7 +341,6 @@ def shuffle_stick_levels(
     size: int,
     elems_per_stick: int,
     ea: ElementArrangement,
-    device_size: int | None = None,
 ) -> list[tuple[int, int]]:
     """Element arrangement shuffle: compute nested levels for stick dimension
 
@@ -346,27 +349,24 @@ def shuffle_stick_levels(
     levels of size 1.
 
     Args:
-        size: Logical size of the stick dim per core.
-        device_size: Size of the stick dim per core as laid out on the device,
-            which is padded to whole sticks (and, for DL16_TO_FP32, to whole
-            stick pairs). Defaults to ``size`` when not given.
+        size: Size of the stick dim per core that the shuffle iterates, which
+            covers whole sticks, and whole FP16 sticks for DL16_TO_FP32
+            (``spyre_kernel._adjust_for_staggered_ea``).
     """
-    # The layout pads the stick dim, so count sticks from the device size.
-    padded = max(size, device_size) if device_size is not None else size
     if ea not in STAGGERED_EAS:
         levels = [
             (elems_per_stick, 1),
-            (-(-padded // elems_per_stick), elems_per_stick),
+            (-(-size // elems_per_stick), elems_per_stick),
         ]
     elif elems_per_stick == 64:
-        levels = [(4, 1), (2, 32), (8, 4), (-(-padded // 64), 64)]
+        levels = [(4, 1), (2, 32), (8, 4), (-(-size // 64), 64)]
     elif elems_per_stick == 32:
         # The stagger unit is a pair of sticks.
-        sticks = -(-padded // 32)
+        sticks = -(-size // 32)
         if sticks % 2:
             raise Unsupported(
                 f"shuffle: {ea.name} requires whole stick pairs, got "
-                f"{sticks} stick(s) for a stick dim of {padded} per core"
+                f"{sticks} stick(s) for a stick dim of {size} per core"
             )
         levels = [(4, 1), (8, 8), (2, 4), (sticks // 2, 64)]
     else:
@@ -383,18 +383,9 @@ def shuffle_stick_coord_info(
     elems_per_stick: int,
     padding: str,
     ea: ElementArrangement,
-    device_size: int | None = None,
 ) -> dict:
-    """Coordinate info of the stick dim of a `shuffle` tensor, in arrangement `ea`.
-
-    `device_size` is the whole (all cores) device size of the stick dim.
-    """
-    levels = shuffle_stick_levels(
-        size,
-        elems_per_stick,
-        ea,
-        None if device_size is None else -(-device_size // nsplits),
-    )
+    """Coordinate info of the stick dim of a `shuffle` tensor, in arrangement `ea`."""
+    levels = shuffle_stick_levels(size, elems_per_stick, ea)
     zero = {"Affine": {"alpha_": 0, "beta_": 0}}
     return {
         "spatial": 3,
@@ -437,14 +428,10 @@ def gen_coord_info_value(
     core_stride: int | None = None,
     element_arrangement: ElementArrangement = ElementArrangement.STANDARD,
     is_ea_shuffle: bool = False,
-    stick_device_size: int | None = None,
 ):
     """
     Args:
         is_ea_shuffle: True for a `shuffle` that changes the element arrangement.
-        stick_device_size: Device size of the stick dim over all cores; a
-        `shuffle` counts sticks from it, as the device pads it to whole sticks
-        (and stick pairs).
         conv_params: Dict with padding info for convolution ops; contains 'conv_padding' (pad type) and 'total_size' (per-core slice size for padding dims).
         If conv_params is not specified, pad type should default to "nopad" and total_size to size.
     """
@@ -512,7 +499,6 @@ def gen_coord_info_value(
             elems_per_stick,
             padding,
             element_arrangement,
-            stick_device_size,
         )
     elif is_stick_dim and tensor_idx == 0 and opfunc == "batchmatmulfp8":
         return {
@@ -828,20 +814,22 @@ def generate_sdsc(
             arg_index=arg_index,
         )
 
-    def offset_as_symbol(s, kind: SymbolKind):
-        key: tuple | int
-        if kind.is_pool:
-            key = ("pool", s)
-        elif kind.kind == "kernel":
-            key = ("kernel", kind.arg_index)
-        elif kind.kind == "kernel_slice":
-            key = ("kernel_slice", kind.arg_index, kind.offset)
-        elif kind.is_shard_kernel:
-            key = ("shard_kernel", kind.arg_index, kind.core_idx)
-        else:
-            # kernel_derived: s is a large per-core HBM byte address,
-            # distinct from pool offsets and sentinel values.
-            key = s
+    def offset_as_symbol(s, kind: SymbolKind, key: tuple | int | None = None):
+        # ``key`` overrides the default lookup key: a derived symbol whose
+        # value ``s`` is a placeholder, not an address (a shard box address).
+        if key is None:
+            if kind.is_pool:
+                key = ("pool", s)
+            elif kind.kind == "kernel":
+                key = ("kernel", kind.arg_index)
+            elif kind.kind == "kernel_slice":
+                key = ("kernel_slice", kind.arg_index, kind.offset)
+            elif kind.is_shard_kernel:
+                key = ("shard_kernel", kind.arg_index, kind.core_idx)
+            else:
+                # kernel_derived: s is a large per-core HBM byte address,
+                # distinct from pool offsets and sentinel values.
+                key = s
         if key not in local_symbols:
             local_symbols[key] = -(symbol_id_offset + len(local_symbols) + 1)
             symbols.append(s)
@@ -892,8 +880,9 @@ def generate_sdsc(
                     f"only (arg {tensor.arg_index}, allocation {tensor.allocation})"
                 )
             shard_bytes = tensor.non_unified_shard_bytes
+            box_offset = tensor.non_unified_offset_bytes
             for c in range(sdsc_spec.num_cores):
-                offset_as_symbol(
+                shard_sym = offset_as_symbol(
                     tensor.arg_index,
                     SymbolKind.shard_kernel(
                         arg_index=tensor.arg_index,
@@ -902,6 +891,26 @@ def generate_sdsc(
                         shard_bytes=shard_bytes,
                     ),
                 )
+                if box_offset:
+                    # A box read (an in-graph slice on non-shard dims) starts
+                    # box_offset bytes into each core's own chunk. The shard
+                    # address stays the bundle parameter (shared by every
+                    # read of the tensor); this core's read address is
+                    # derived from it, which bundle.py emits as an
+                    # arith.addi on the parameter and kernel_cache hashes
+                    # by its offset. The value is a placeholder: a derived
+                    # symbol is always resolved through its base.
+                    offset_as_symbol(
+                        box_offset,
+                        SymbolKind.kernel_derived(
+                            # Bundle-global symbols index (symbol_id_offset
+                            # included), as for kernel_slice below.
+                            base_sym_idx=abs(shard_sym) - 1,
+                            offset=box_offset,
+                            arg_index=tensor.arg_index,
+                        ),
+                        key=("shard_box", tensor.arg_index, c, box_offset),
+                    )
             affine_strides.append([{} for _ in tiled_symbols])
             continue
         if "lx" in tensor.allocation:
@@ -1070,9 +1079,14 @@ def generate_sdsc(
         # All per-core addresses were already registered by the per-tensor loop
         # above. Look them up using the same key scheme as offset_as_symbol.
         if tensor.non_unified:
+            box_offset = tensor.non_unified_offset_bytes
             return {
                 f"[{c}, 0, 0]": str(
-                    local_symbols[("shard_kernel", tensor.arg_index, c)]
+                    local_symbols[
+                        ("shard_box", tensor.arg_index, c, box_offset)
+                        if box_offset
+                        else ("shard_kernel", tensor.arg_index, c)
+                    ]
                 )
                 for c in range(sdsc_spec.num_cores)
             }
@@ -1195,7 +1209,6 @@ def generate_sdsc(
                 ),
                 element_arrangement=tensor.element_arrangement,
                 is_ea_shuffle=is_ea_shuffle,
-                stick_device_size=tensor.stick_device_size,
             )
         return result
 
@@ -1648,6 +1661,11 @@ def generate_sdsc(
                                     "attributes_": {
                                         "dataFormat_": sdsc_spec.data_format.name,
                                         "fidelity_": "regular",
+                                        **(
+                                            {"scanDim_": str(sdsc_spec.scan_dim)}
+                                            if sdsc_spec.scan_dim is not None
+                                            else {}
+                                        ),
                                     },
                                     "inputLabeledDs": [
                                         f"Tensor{i}-idx{i}"

@@ -29,7 +29,13 @@ from torch.utils import _pytree as pytree
 from torch._dynamo.testing import make_test_cls_with_patches
 
 import unittest
-from utils_inductor import _expect_raise_test, _safe_test_name, compare_with_cpu
+from utils_inductor import (
+    DEVICE,
+    _compile_and_run,
+    _expect_raise_test,
+    _safe_test_name,
+    compare_with_cpu,
+)
 
 _test_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.append(_test_dir)
@@ -158,8 +164,7 @@ _LX_KNOWN_FAILURES = (
         match="per-core tensor span",
     ),
     _LxKnownFailure(
-        r"test_flatten_3d_noncontig_(full_lx_planning_pointwise"
-        r"|partial_lx_planning_(pointwise|reduction))",
+        r"test_flatten_3d_noncontig_(full|partial)_lx_planning_(pointwise|reduction)",
         "TODO(#6940): flatten of a permuted tensor gives a sub-stick stick "
         "expression, Mod(d, 3)",
         match="Unexpected stick expression Mod(",
@@ -171,13 +176,6 @@ _LX_KNOWN_FAILURES = (
         match="no supported output layout found",
     ),
     _LxKnownFailure(
-        r"test_flatten_(2d_full|3d_full|3d_mixed_dims|3d_neg_full|3d_noncontig_full"
-        r"|4d_full|4d_large_full)_lx_planning_reduction",
-        "#6938: the sum over the flattened tensor splits more than one reduction dim "
-        "across cores, which dbo-opt rejects",
-        raises=InductorError,
-    ),
-    _LxKnownFailure(
         r"test_unbind_(2d_dim1|2d_dimneg1|3d_dim2|3d_dimneg1|4d_dim3)"
         r"_lx_planning_(pointwise|reduction)",
         "#6435: assert device_dim is not None in _pad_restickify_output for the "
@@ -187,6 +185,11 @@ _LX_KNOWN_FAILURES = (
     _LxKnownFailure(
         r"test_log_log_zero_val_lx_planning_(pointwise|reduction)",
         "#6054: log(0) = -inf, and the wrap's -inf + -inf gives NaN on the device",
+        raises=AssertionError,
+    ),
+    _LxKnownFailure(
+        r"test_log1p_fp16_log1p_special_fp16_lx_planning_pointwise",
+        "#5190: log1p(-1) = -inf, and the wrap's -inf + -inf gives NaN on the device",
         raises=AssertionError,
     ),
     _LxKnownFailure(
@@ -364,6 +367,36 @@ class _LxPlanningTwoOpTestBase(unittest.TestCase):
 
         return compare_with_cpu(self.wrap(fn), *args, **kwargs)
 
+    def compare_values_and_indices(self, fn, x, ref=None):
+        """``TestOps.compare_values_and_indices`` with the wrap appended.
+
+        The wrap changes the fp16 values only. The int64 indices pass through it
+        and are still compared exactly. ``ref`` is the reference ``(values,
+        indices)`` of the unwrapped ``fn``, with fp64 values, as in ``TestOps``.
+        The wrap runs on the fp64 values before they are cast, so that an
+        overflow in the appended op happens in DLFloat16 range, as on the device.
+        """
+        wrapped = self.wrap(fn)
+        if ref is None:
+            ref_values, ref_indices = wrapped(x)
+        else:
+            ref_values = self.wrap_dlfloat16_reference(ref[0])
+            ref_indices = ref[1]
+        # Compiled only, unlike TestOps.compare_values_and_indices. LX planning
+        # assigns scratchpad buffers across the ops of one compiled graph, and an
+        # eager call dispatches each op separately, so the wrap's appended op
+        # would not share a graph with the sort or topk. An eager run would repeat
+        # what TestOps already checks and exercise no LX planning.
+        values, indices = _compile_and_run(wrapped, [x], DEVICE)
+        torch.testing.assert_close(
+            values,
+            ref_values.to(values.dtype),
+            atol=max(0.1, self._wrap_atol_floor),
+            rtol=max(0.1, self._wrap_rtol_floor),
+            equal_nan=True,
+        )
+        torch.testing.assert_close(indices, ref_indices, atol=0, rtol=0)
+
     def compare(
         self,
         fn,
@@ -453,7 +486,6 @@ _copy_canonical_tests(
     REDUCTION_TEST_FAILURES if not tests_lx_planning_run_skips else None,
     INHERITED_TEST_ATTRIBUTES,
 )
-
 
 if tests_lx_planning_full:
     # Only the full suite copies every case, so only it can tell a stale entry.
